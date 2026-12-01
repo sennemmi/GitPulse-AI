@@ -4,13 +4,13 @@ import java.util.Map;
 import java.util.List;
 import java.util.concurrent.Executors;
 
-import com.alibaba.csp.sentinel.Entry;
-import com.alibaba.csp.sentinel.SphU;
-import com.alibaba.csp.sentinel.slots.block.BlockException;
+import cn.hhu.sen.agentsproj.config.TaskMdc;
+import cn.hhu.sen.agentsproj.service.DownstreamCalls;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cn.hhu.sen.agentsproj.client.GitHubApiClient;
 import cn.hhu.sen.agentsproj.model.ProjectAnalysis;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
@@ -23,15 +23,18 @@ public class ResearchAgent {
     private final ChatClient chatClient;
     private final GitHubApiClient apiClient;
     private final ObjectMapper objectMapper;
+    private final DownstreamCalls downstream;
     private final boolean demoMode;
 
     public ResearchAgent(ChatClient.Builder builder,
                          GitHubApiClient apiClient,
                          ObjectMapper objectMapper,
+                         DownstreamCalls downstream,
                          @Value("${app.demo-mode:false}") boolean demoMode) {
         this.chatClient = builder.build();
         this.apiClient = apiClient;
         this.objectMapper = objectMapper;
+        this.downstream = downstream;
         this.demoMode = demoMode;
     }
 
@@ -55,11 +58,12 @@ public class ResearchAgent {
         Map<String, Object> repoMeta;
         int contributorCount;
 
+        var mdc = MDC.getCopyOfContextMap();
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            var readmeFuture = executor.submit(() -> apiClient.getReadme(owner, repo));
-            var fileTreeFuture = executor.submit(() -> apiClient.getFileTree(owner, repo));
-            var metaFuture = executor.submit(() -> apiClient.getRepoMeta(owner, repo));
-            var contributorFuture = executor.submit(() -> apiClient.getContributorCount(owner, repo));
+            var readmeFuture = executor.submit(() -> TaskMdc.withContext(mdc, () -> apiClient.getReadme(owner, repo)));
+            var fileTreeFuture = executor.submit(() -> TaskMdc.withContext(mdc, () -> apiClient.getFileTree(owner, repo)));
+            var metaFuture = executor.submit(() -> TaskMdc.withContext(mdc, () -> apiClient.getRepoMeta(owner, repo)));
+            var contributorFuture = executor.submit(() -> TaskMdc.withContext(mdc, () -> apiClient.getContributorCount(owner, repo)));
 
             readme = readmeFuture.get();
             fileTree = fileTreeFuture.get();
@@ -68,7 +72,7 @@ public class ResearchAgent {
             int cnt = 0;
             try {
                 cnt = contributorFuture.get();
-            } catch (Exception e) {
+            } catch (java.util.concurrent.ExecutionException e) {
                 log.warn("[ResearchAgent] 获取贡献者数量失败，降级为 -1: {}", e.getMessage());
                 cnt = -1;
             }
@@ -82,6 +86,8 @@ public class ResearchAgent {
             throw new RuntimeException("获取项目基础数据失败", e);
         }
 
+        readme = readme == null ? "" : readme;
+        fileTree = fileTree == null ? "" : fileTree;
         String safeReadme = readme.length() > 100_000
                 ? readme.substring(0, 100_000) + "\n...(超长README已截断)" : readme;
 
@@ -110,31 +116,26 @@ public class ResearchAgent {
                 %s
                 """.formatted(fullName, language, stars, forks, openIssues, contributorCount, fileTree, safeReadme);
 
-        long llmStart = System.currentTimeMillis();
-        Entry entry = null;
-        String json;
-        try {
-            entry = SphU.entry("llmCall");
-            json = chatClient.prompt()
+        String json = downstream.call(DownstreamCalls.Kind.LLM, () -> {
+            String content = chatClient.prompt()
                     .system(new ClassPathResource("prompts/research-agent.st"))
                     .user(rawData)
                     .call()
                     .content();
-            log.info("[ResearchAgent] LLM 调用完成 | 响应长度: {}字 | 耗时: {}ms",
-                    json.length(), System.currentTimeMillis() - llmStart);
-        } catch (BlockException e) {
-            log.warn("[ResearchAgent] LLM 调用被熔断，降级处理");
-            throw new RuntimeException("AI 服务暂时不可用，请稍后重试");
-        } finally {
-            if (entry != null) {
-                entry.exit();
+            if (content == null || content.isBlank()) {
+                throw cn.hhu.sen.agentsproj.exception.AiServiceException.serviceError("研究模型返回空响应", null);
             }
-        }
+            return content;
+        });
 
         try {
             String cleanJson = json.replaceAll("```json|```", "").trim();
             ProjectAnalysis analysis = objectMapper.readValue(cleanJson, ProjectAnalysis.class);
             analysis.setFullName(fullName);
+            analysis.setDegradationReason(null);
+            if (analysis.getOneLiner() == null || analysis.getOneLiner().isBlank()) {
+                throw new IllegalArgumentException("缺少项目定位");
+            }
             log.info("[ResearchAgent] 完成: {} | 总耗时: {}ms", fullName,
                     System.currentTimeMillis() - start);
             return analysis;
@@ -143,7 +144,8 @@ public class ResearchAgent {
             ProjectAnalysis fallback = new ProjectAnalysis();
             fallback.setFullName(fullName);
             fallback.setOneLiner(fullName + " - GitHub 热门项目");
-            fallback.setWhyPopular(json);
+            fallback.setWhyPopular("研究模型返回的数据无法解析");
+            fallback.setDegradationReason("RESEARCH_PARSE_ERROR: 仅提供基础仓库信息");
             return fallback;
         }
     }

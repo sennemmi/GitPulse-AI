@@ -16,4 +16,5 @@ public class ProjectAnalysis {
     private String targetAudience;    // 目标人群
     private String quickStart;        // 快速上手命令
     private List<String> tags;        // 推荐标签
+    private String degradationReason;
 }

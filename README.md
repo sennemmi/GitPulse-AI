@@ -169,7 +169,9 @@ Idempotency-Token: <token>
 }
 ```
 
-接口返回 `taskId`。支持的自然语言示例包括：
+接口返回 `taskId` 和任务状态。首次提交需要有效的 Token。任务已受理后，带同一 Token 重试会返回原任务 ID 和当前状态，Redis 中签发记录过期后也可以回读。
+
+支持的自然语言示例包括：
 
 - `分析 https://github.com/owner/repository`
 - `查看 GitHub 热榜`
@@ -182,7 +184,11 @@ Idempotency-Token: <token>
 GET /api/agent/task/{taskId}
 ```
 
-任务状态通常依次为 `PENDING`、`INTENT_RECOGNIZED`、`DATA_FETCHING`、`AI_ANALYZING`、`REPORT_GENERATING`、`SUCCESS` 或 `FAILED`。
+任务由 `PENDING` 进入 `PROCESSING`。可重试故障进入 `RETRYING`，等待下一次投递。`SUCCESS`、`DEGRADED` 和 `FAILED` 是终态。`DEGRADED` 同时包含可用的 `resultData` 和降级原因 `errorMsg`。
+
+MySQL 同事务写入任务和 Outbox。RocketMQ 确认后将投递记录标为 `SENT`，发送失败由定时任务按退避重投。耗尽发送次数后记录转为 `DEAD`，同一执行代次中仍等待投递的任务转为 `FAILED`。消费者通过条件更新抢占任务，只有持有当前执行租约的 Worker 能提交结果。进程退出后由租约恢复任务补投。
+
+分析缓存按仓库名、模型、分析版本和演示模式区分，默认新鲜度 7 天。修改研究提示词或缓存内容契约时更新 `app.cache.analysis-version`。日志分别记录 Redis 命中、MySQL 回填、Research 调用、过期和 Redis 故障。启用 MCP 时，每份报告最多执行一次 `search_repositories`，在报告里列出通过校验的候选仓库、链接和采集时间。
 
 启用发布/导出意图时，Markdown 文件默认写入 `exports/`。
 
@@ -338,15 +344,17 @@ public class CustomTools {
 ## 测试
 
 ```bash
-# 运行所有测试
+# 默认运行全部离线测试
 ./mvnw test
 
-# 运行基准测试
-./mvnw test -Dtest=*BenchmarkTest
+# 使用本机 Maven 缓存完全离线运行
+mvn -o test
 
-# 运行集成测试
-./mvnw test -Dtest=FullWorkflowIntegrationTest
+# 显式开启真实中间件检查，需先准备 MySQL、Redis、RocketMQ 和适用的模型配置
+mvn test -Dgitpulse.live-tests=true -Dtest=AgentsProjApplicationTests,FullWorkflowIntegrationTest,AnalysisLatencyTest
 ```
+
+离线评测输出分层缓存命中、实际故障注入和恢复次数，以及模拟 I/O 的耗时。真实延迟用例从 HTTP 提交计时到完整报告可读，并通过 `taskId` 对照队列、GitHub、LLM 和 MCP 日志。现有 MySQL 库会在应用启动时通过 `schema.sql` 补齐列和表，升级时数据库账号需要 DDL 权限。
 
 ## 部署
 

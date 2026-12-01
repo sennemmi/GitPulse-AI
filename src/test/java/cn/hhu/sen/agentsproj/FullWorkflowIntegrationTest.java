@@ -5,6 +5,7 @@ import cn.hhu.sen.agentsproj.model.WorkflowContext;
 import cn.hhu.sen.agentsproj.repository.TaskRecordRepository;
 import cn.hhu.sen.agentsproj.service.GitHubWorkflowService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 
@@ -15,6 +16,7 @@ import java.util.concurrent.TimeoutException;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest
+@EnabledIfSystemProperty(named = "gitpulse.live-tests", matches = "true")
 public class FullWorkflowIntegrationTest {
 
     @Autowired
@@ -77,7 +79,7 @@ public class FullWorkflowIntegrationTest {
                 lastStatus = currentStatus;
             }
 
-            if ("SUCCESS".equals(currentStatus) || "FAILED".equals(currentStatus)) {
+            if (task.getTaskStatus().isTerminal()) {
                 return task;
             }
             Thread.sleep(3000);

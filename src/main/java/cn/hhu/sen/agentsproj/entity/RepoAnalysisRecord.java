@@ -2,6 +2,7 @@ package cn.hhu.sen.agentsproj.entity;
 
 import jakarta.persistence.*;
 import lombok.Data;
+import java.time.LocalDateTime;
 
 @Data
 @Entity
@@ -12,4 +13,6 @@ public class RepoAnalysisRecord {
 
     @Column(columnDefinition = "TEXT")
     private String analysisJson;
+    private String analysisVersion;
+    private LocalDateTime analyzedAt;
 }

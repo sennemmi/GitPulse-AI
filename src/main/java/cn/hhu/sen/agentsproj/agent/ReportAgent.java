@@ -1,49 +1,53 @@
 package cn.hhu.sen.agentsproj.agent;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cn.hhu.sen.agentsproj.model.ProjectAnalysis;
 import cn.hhu.sen.agentsproj.model.TechReport;
+import cn.hhu.sen.agentsproj.service.DownstreamCalls;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.mcp.SyncMcpToolCallbackProvider;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Component;
 
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Component
 public class ReportAgent {
+    private static final Set<String> MATURITY = Set.of("Experimental", "Alpha", "Beta", "Stable");
 
     private final ChatClient chatClient;
     private final ObjectMapper objectMapper;
+    private final GitHubCompetitorSearch competitorSearch;
+    private final DownstreamCalls downstream;
+    private final Clock clock;
     private final boolean demoMode;
 
-    public ReportAgent(ChatClient.Builder builder,
-                       ObjectMapper objectMapper,
-                       ObjectProvider<SyncMcpToolCallbackProvider> mcpToolCallbackProvider,
-                       @Value("${app.demo-mode:false}") boolean demoMode) {
-        ChatClient.Builder reportBuilder = builder;
-        SyncMcpToolCallbackProvider provider = mcpToolCallbackProvider.getIfAvailable();
-        if (provider != null) {
-            reportBuilder = reportBuilder.defaultToolCallbacks(provider.getToolCallbacks());
-        }
-        this.chatClient = reportBuilder.build();
+    public ReportAgent(ChatClient.Builder builder, ObjectMapper objectMapper, GitHubCompetitorSearch competitorSearch,
+                       DownstreamCalls downstream, Clock clock, @Value("${app.demo-mode:false}") boolean demoMode) {
+        this.chatClient = builder.build();
         this.objectMapper = objectMapper;
+        this.competitorSearch = competitorSearch;
+        this.downstream = downstream;
+        this.clock = clock;
         this.demoMode = demoMode;
     }
 
     public TechReport generateTechReport(ProjectAnalysis analysis) {
-        log.info("[ReportAgent] 开始生成技术报告: {}", analysis.getFullName());
-        long start = System.currentTimeMillis();
-
         if (demoMode) {
-            TechReport report = buildDemoReport(analysis);
-            log.info("[ReportAgent] 演示模式完成 | 项目: {} | 评分: {} | 耗时: {}ms",
-                    report.getRepoName(), report.getScore(), System.currentTimeMillis() - start);
+            return buildDemoReport(analysis);
+        }
+        if (analysis.getDegradationReason() != null) {
+            var report = fallback(analysis, analysis.getDegradationReason());
+            report.setRepoName(analysis.getFullName());
+            report.setGeneratedAt(LocalDateTime.now(clock));
             return report;
         }
 
@@ -55,48 +59,92 @@ public class ReportAgent {
                 目标人群：%s
                 快速上手：%s
                 推荐标签：%s
+                """.formatted(analysis.getFullName(), analysis.getOneLiner(), analysis.getWhyPopular(),
+                join(analysis.getHighlights()), analysis.getTargetAudience(), analysis.getQuickStart(),
+                join(analysis.getTags()));
 
-                你有 search_repositories 工具可以调用。
-                请在生成 competitorComparison 字段前，自行搜索同类项目做对比分析。
-                如果第一次搜索结果不理想，可以换关键词再搜一次。
-                """.formatted(
-                analysis.getFullName(),
-                analysis.getOneLiner(),
-                analysis.getWhyPopular(),
-                analysis.getHighlights() != null
-                        ? String.join("、", analysis.getHighlights()) : "",
-                analysis.getTargetAudience(),
-                analysis.getQuickStart(),
-                analysis.getTags() != null
-                        ? String.join("、", analysis.getTags()) : ""
-        );
-
-        String json = chatClient.prompt()
+        String json = downstream.call(DownstreamCalls.Kind.LLM, () -> chatClient.prompt()
                 .system(new ClassPathResource("prompts/report-agent.st"))
                 .user(userInput)
                 .call()
-                .content();
+                .content());
 
-        try {
-            String cleanJson = json.replaceAll("```json|```", "").trim();
-            TechReport report = objectMapper.readValue(cleanJson, TechReport.class);
-            report.setRepoName(analysis.getFullName());
-            report.setGeneratedAt(LocalDateTime.now());
-            log.info("[ReportAgent] 技术报告生成完成 | 项目: {} | 评分: {} | 耗时: {}ms",
-                    report.getRepoName(), report.getScore(),
-                    System.currentTimeMillis() - start);
-            return report;
-        } catch (Exception e) {
-            log.error("[ReportAgent] JSON解析失败", e);
-            TechReport fallback = new TechReport();
-            fallback.setRepoName(analysis.getFullName());
-            fallback.setSummary(analysis.getOneLiner());
-            fallback.setMaturity("Unknown");
-            fallback.setCoreValue(analysis.getWhyPopular());
-            fallback.setScore(50);
-            fallback.setGeneratedAt(LocalDateTime.now());
-            return fallback;
+        TechReport report = parseReport(json, analysis);
+        var search = competitorSearch.search(analysis);
+        report.setRepoName(analysis.getFullName());
+        report.setGeneratedAt(LocalDateTime.now(clock));
+        report.setCompetitorEvidence(search.evidence());
+        report.setCompetitorComparison(search.evidence().isEmpty() ? search.note() :
+                search.evidence().stream().map(e -> "- [%s](%s)%s（采集时间 %s）".formatted(e.repoName(), e.url(),
+                        e.stars() == null ? "" : " · " + e.stars() + " Stars", e.collectedAt()))
+                        .collect(Collectors.joining("\n", "GitHub 搜索候选\n", "")));
+        if (search.incomplete() && report.getQuality() == TechReport.Quality.COMPLETE) {
+            report.setQuality(TechReport.Quality.PARTIAL);
+            report.setDegradationReason(search.note());
         }
+        log.info("[ReportAgent] repo={} quality={} reason={}", report.getRepoName(),
+                report.getQuality(), report.getDegradationReason());
+        return report;
+    }
+
+    private TechReport parseReport(String json, ProjectAnalysis analysis) {
+        try {
+            var fields = objectMapper.readTree(json == null ? "" : json.replaceAll("^```(?:json)?\\s*|\\s*```$", "").trim());
+            if (fields == null || !fields.isObject() || !fields.path("summary").isTextual()
+                    || !fields.path("coreValue").isTextual() || !fields.path("score").isIntegralNumber()
+                    || !fields.path("score").canConvertToInt()) {
+                return fallback(analysis, "REPORT_INVALID_FIELDS: 缺少有效评分");
+            }
+            TechReport report = objectMapper.treeToValue(fields, TechReport.class);
+            if (blank(report.getSummary()) || blank(report.getCoreValue())
+                    || report.getScore() < 0 || report.getScore() > 100) {
+                return fallback(analysis, "REPORT_INVALID_FIELDS: 核心字段缺失或评分越界");
+            }
+            boolean maturityValid = report.getMaturity() != null && MATURITY.contains(report.getMaturity());
+            report.setQuality(TechReport.Quality.COMPLETE);
+            report.setDegradationReason(null);
+            if (!maturityValid || !fields.path("adoptionAdvice").isTextual() || blank(report.getAdoptionAdvice())
+                    || !validStrings(fields.path("riskPoints")) || !validStrings(fields.path("techStack"))) {
+                report.setQuality(TechReport.Quality.PARTIAL);
+                report.setDegradationReason("REPORT_INCOMPLETE: 成熟度、技术栈、风险或引入建议缺失");
+                if (!maturityValid) {
+                    report.setMaturity("Unknown");
+                }
+            }
+            return report;
+        } catch (JsonProcessingException e) {
+            return fallback(analysis, "REPORT_PARSE_ERROR: 模型输出无法解析");
+        }
+    }
+
+    private TechReport fallback(ProjectAnalysis analysis, String reason) {
+        TechReport fallback = new TechReport();
+        fallback.setSummary(analysis.getOneLiner());
+        fallback.setMaturity("Unknown");
+        fallback.setCoreValue(analysis.getWhyPopular());
+        fallback.setQuality(TechReport.Quality.DEGRADED);
+        fallback.setDegradationReason(reason);
+        return fallback;
+    }
+
+    private boolean blank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private boolean validStrings(com.fasterxml.jackson.databind.JsonNode values) {
+        if (!values.isArray() || values.isEmpty()) {
+            return false;
+        }
+        for (var value : values) {
+            if (!value.isTextual() || value.asText().isBlank()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private String join(List<String> values) {
+        return values == null ? "" : values.stream().filter(Objects::nonNull).collect(Collectors.joining("、"));
     }
 
     private TechReport buildDemoReport(ProjectAnalysis analysis) {
@@ -115,7 +163,7 @@ public class ReportAgent {
         report.setAdoptionAdvice("适合作为技术情报原型或内部工具继续迭代；正式上线前应切换真实凭证并补齐安全与运维能力。");
         report.setCompetitorComparison("GitHub Trending：偏实时热榜抓取；GitPulse AI：增加结构化分析、报告生成与异步任务编排。");
         report.setScore(78);
-        report.setGeneratedAt(LocalDateTime.now());
+        report.setGeneratedAt(LocalDateTime.now(clock));
         return report;
     }
 }

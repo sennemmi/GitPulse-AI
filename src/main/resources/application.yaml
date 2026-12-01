@@ -27,6 +27,9 @@ spring:
     virtual:
       enabled: true
   ai:
+    # Workflow retries are persisted in the Outbox.
+    retry:
+      max-attempts: 1
     # OpenAI 兼容配置（用于连接 ModelScope 魔搭社区）
     openai:
       api-key: ${MODELSCOPE_API_KEY:}
@@ -39,7 +42,7 @@ spring:
     mcp:
       client:
         enabled: ${MCP_ENABLED:false}
-        request-timeout: 120s
+        request-timeout: 15s
         stdio:
           connections:
             github-mcp:
@@ -78,6 +81,7 @@ rocketmq:
   producer:
     group: agents-producer-group
     send-message-timeout: 3000
+    retry-times-when-send-failed: 0
 
 app:
   demo-mode: ${APP_DEMO_MODE:false}

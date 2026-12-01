@@ -14,6 +14,12 @@ import java.util.concurrent.TimeoutException;
 @Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler {
+    @ExceptionHandler(RetryableWorkException.class)
+    public ResponseEntity<ErrorResponse> handleRetryableWork(RetryableWorkException e) {
+        return ResponseEntity.status(503)
+                .header("Retry-After", Long.toString(Math.max(1, e.getRetryAfter().toSeconds())))
+                .body(new ErrorResponse(e.getCode(), e.getMessage(), LocalDateTime.now()));
+    }
 
     @ExceptionHandler(BusinessException.class)
     public ResponseEntity<ErrorResponse> handleBusinessException(BusinessException e) {

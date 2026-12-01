@@ -1,114 +1,69 @@
 package cn.hhu.sen.agentsproj.benchmark;
 
-import cn.hhu.sen.agentsproj.agent.ResearchAgent;
-import cn.hhu.sen.agentsproj.entity.TaskRecord;
-import cn.hhu.sen.agentsproj.model.WorkflowContext;
-import cn.hhu.sen.agentsproj.repository.RepoAnalysisRepository;
-import cn.hhu.sen.agentsproj.repository.TaskRecordRepository;
-import cn.hhu.sen.agentsproj.service.AnalysisCacheService;
-import cn.hhu.sen.agentsproj.service.GitHubWorkflowService;
-import org.junit.jupiter.api.BeforeEach;
+import cn.hhu.sen.agentsproj.exception.AiServiceException;
+import cn.hhu.sen.agentsproj.support.OfflineCache;
+import cn.hhu.sen.agentsproj.support.OfflineWorkflow;
 import org.junit.jupiter.api.Test;
-import org.redisson.api.RedissonClient;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.mock.mockito.SpyBean;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.doAnswer;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
-@SpringBootTest
 class TaskSuccessRateTest {
-
-    @Autowired
-    private GitHubWorkflowService workflowService;
-    @Autowired
-    private TaskRecordRepository taskRepository;
-    @Autowired
-    private AnalysisCacheService cacheService;
-    @Autowired
-    private RedissonClient redissonClient;
-    @Autowired
-    private RepoAnalysisRepository analysisRepository;
-
-    @SpyBean
-    private ResearchAgent researchAgent;
-
-    private static final List<String> REPOS = List.of(
-            "microsoft/vscode", "facebook/react", "golang/go",
-            "torvalds/linux", "kubernetes/kubernetes",
-            "apache/kafka", "elastic/elasticsearch", "redis/redis",
-            "nginx/nginx", "grafana/grafana"
-    );
-
-    @BeforeEach
-    void warmUpCache() {
-        redissonClient.getMapCache("repo:analysis:cache").clear();
-        redissonClient.getBucket("repo:bloom:filter").delete();
-        analysisRepository.deleteAll();
-
-        System.out.println("=== 预热缓存 ===");
-        for (String repo : REPOS) {
-            try {
-                cacheService.getOrAnalyze(repo);
-            } catch (Exception e) {
-                System.err.println("预热失败: " + repo);
-            }
-        }
-        System.out.println("=== 缓存预热完成 ===");
-    }
-
     @Test
-    void measureSuccessRateUnderFault() throws Exception {
-        int totalTasks = 20;
-        AtomicInteger callCount = new AtomicInteger(0);
+    void injectsTransientFailuresOnColdKeysAndMeasuresActualRecovery() {
+        try (var flow = new OfflineWorkflow()) {
+            flow.cache.service.getOrAnalyze("fixture/warmup");
+            var calls = new ConcurrentHashMap<String, Integer>();
+            var injections = new AtomicInteger();
+            List<String> ids = IntStream.range(0, 20).mapToObj(i -> "task-" + i).toList();
+            var injectedKeys = IntStream.range(0, ids.size()).filter(i -> i % 3 == 0)
+                    .mapToObj(i -> "fixture/" + ids.get(i)).toList();
+            doAnswer(invocation -> {
+                String repo = invocation.getArgument(0);
+                int call = calls.merge(repo, 1, Integer::sum);
+                if (injectedKeys.contains(repo) && call == 1) {
+                    injections.incrementAndGet();
+                    throw AiServiceException.timeout();
+                }
+                return OfflineCache.analysis(repo);
+            }).when(flow.cache.research).run(anyString());
 
-        doAnswer(invocation -> {
-            int count = callCount.incrementAndGet();
-            if (count % 3 == 0) {
-                throw new RuntimeException("模拟LLM 503 超时");
-            }
-            return invocation.callRealMethod();
-        }).when(researchAgent).run(anyString());
+            ids.forEach(id -> flow.submit(id, "fixture/" + id));
+            flow.publisher.dispatchDue();
+            flow.deliver();
 
-        List<String> taskIds = new ArrayList<>();
+            var retrying = ids.stream().filter(id -> flow.task(id).getStatus().equals("RETRYING")).toList();
+            assertThat(injections.get()).isEqualTo(7);
+            assertThat(calls).hasSize(20);
+            assertThat(retrying).hasSize(injections.get()).allSatisfy(id -> {
+                assertThat(flow.task(id).getErrorMsg()).startsWith("AI_TIMEOUT:");
+                assertThat(flow.task(id).getResultData()).isNull();
+            });
 
-        for (int i = 0; i < totalTasks; i++) {
-            String repo = REPOS.get(i % REPOS.size());
-            String sessionId = UUID.randomUUID().toString().replace("-", "");
-            WorkflowContext ctx = WorkflowContext.builder()
-                    .userMessage("分析 " + repo)
-                    .sessionId(sessionId)
-                    .repoHint(repo)
-                    .build();
-            taskIds.add(workflowService.submitTask(ctx));
+            flow.clock.advance(Duration.ofSeconds(2));
+            flow.publisher.dispatchDue();
+            assertThat(flow.messages).hasSize(7).allSatisfy(message ->
+                    assertThat(message.getExpectedTaskAttempt()).isEqualTo(1));
+            flow.deliver();
+            long successful = ids.stream().map(flow::task).filter(task -> "SUCCESS".equals(task.getStatus())).count();
+            assertThat(successful).isEqualTo(20);
+            assertThat(retrying).allSatisfy(id -> {
+                assertThat(flow.task(id).getExecutionAttempt()).isEqualTo(2);
+                assertThat(flow.task(id).getResultData()).contains("技术分析报告", "80/100");
+                assertThat(flow.task(id).getErrorMsg()).isNull();
+            });
+            int totalCalls = calls.values().stream().mapToInt(Integer::intValue).sum();
+            assertThat(totalCalls).isEqualTo(27);
+            verify(flow.mq, times(27)).syncSend(anyString(), any(cn.hhu.sen.agentsproj.model.AgentTaskMessage.class), anyLong());
+            System.out.printf("离线故障评测 任务=%d Research调用=%d 实际注入=%d 重投=%d 完整报告=%d%n",
+                    ids.size(), totalCalls, injections.get(), retrying.size(), successful);
         }
-
-        System.out.println("等待任务完成（含重试）...");
-        Thread.sleep(Duration.ofMinutes(3));
-
-        long successCount = 0, failedCount = 0;
-        for (String taskId : taskIds) {
-            TaskRecord task = taskRepository.findById(taskId).orElseThrow();
-            if ("SUCCESS".equals(task.getStatus())) successCount++;
-            else failedCount++;
-        }
-
-        double successRate = successCount * 100.0 / totalTasks;
-        System.out.printf("%n=== 成功率统计 ===%n");
-        System.out.printf("总任务数:   %d%n", totalTasks);
-        System.out.printf("成功:       %d%n", successCount);
-        System.out.printf("失败:       %d%n", failedCount);
-        System.out.printf("注入故障率: 33%%%n");
-        System.out.printf("最终成功率: %.1f%%%n", successRate);
-
-        assertThat(successRate).isGreaterThanOrEqualTo(95.0);
     }
 }

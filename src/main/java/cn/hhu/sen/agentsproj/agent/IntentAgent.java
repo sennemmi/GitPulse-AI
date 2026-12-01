@@ -12,6 +12,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import cn.hhu.sen.agentsproj.exception.NonRetryableException;
+import cn.hhu.sen.agentsproj.service.DownstreamCalls;
 
 @Slf4j
 @Component
@@ -19,10 +20,12 @@ public class IntentAgent {
 
     private final ChatClient chatClient;
     private final ObjectMapper objectMapper;
+    private final DownstreamCalls downstream;
     private final boolean demoMode;
 
     private static final Pattern GITHUB_URL = Pattern.compile(
-            "github\\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", Pattern.CASE_INSENSITIVE);
+            "(?<![A-Za-z0-9_.@/-])(?:https?://)?(?:www\\.)?github\\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern REPO_NAME = Pattern.compile(
             "(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![A-Za-z0-9_.-])");
     private static final Pattern TRENDING_INDEX = Pattern.compile(
@@ -30,9 +33,11 @@ public class IntentAgent {
 
     public IntentAgent(ChatClient.Builder builder,
                        ObjectMapper objectMapper,
+                       DownstreamCalls downstream,
                        @Value("${app.demo-mode:false}") boolean demoMode) {
         this.chatClient = builder.build();
         this.objectMapper = objectMapper;
+        this.downstream = downstream;
         this.demoMode = demoMode;
     }
 
@@ -44,32 +49,49 @@ public class IntentAgent {
         }
 
         if (demoMode) {
-            return recognizeDemoIntent(message.trim());
+            return recognizeRuleBasedIntent(message.trim());
         }
 
+        var githubUrl = GITHUB_URL.matcher(message);
+        String pinnedRepo = githubUrl.find() ? cleanRepoHint(githubUrl.group(1)) : null;
+        if (pinnedRepo != null && !githubUrl.find() && !hasComplexIntent(message)) {
+            return recognizeRuleBasedIntent(message.trim());
+        }
         // 1. 规则快速匹配（保留你原来的快速匹配逻辑）
         if (message.contains("热榜") && !message.contains("分析") && !message.contains("文案")) {
             return new IntentResult("FETCH_TRENDING", null);
         }
 
         // 2. LLM 兜底识别
-        String json = chatClient.prompt()
+        String json = downstream.call(DownstreamCalls.Kind.LLM, () -> chatClient.prompt()
                 .system(new ClassPathResource("prompts/intent-agent.st"))
                 .user(message)
                 .call()
-                .content()
-                .trim();
+                .content());
 
         try {
             String cleanJson = json.replaceAll("```json|```", "").trim();
-            return objectMapper.readValue(cleanJson, IntentResult.class);
+            IntentResult result = objectMapper.readValue(cleanJson, IntentResult.class);
+            if (result == null || result.intent() == null || result.intent().isBlank()) {
+                throw new IllegalArgumentException("意图为空");
+            }
+            return new IntentResult(result.intent(), pinnedRepo != null ? pinnedRepo : result.repoHint());
         } catch (Exception e) {
             log.warn("[IntentAgent] 意图识别失败，降级为 ANALYZE_AND_GENERATE. 原文: {}", json);
-            return new IntentResult("ANALYZE_AND_GENERATE", null);
+            return new IntentResult("ANALYZE_AND_GENERATE", pinnedRepo);
         }
     }
 
-    private IntentResult recognizeDemoIntent(String message) {
+    private boolean hasComplexIntent(String message) {
+        String normalized = message.toLowerCase(Locale.ROOT);
+        return normalized.contains("对比") || normalized.contains("compare")
+                || normalized.contains("不要发布") || normalized.contains("不要导出")
+                || normalized.contains("不发布") || normalized.contains("不导出")
+                || normalized.contains("do not publish") || normalized.contains("don't publish")
+                || normalized.contains("do not export") || normalized.contains("don't export");
+    }
+
+    private IntentResult recognizeRuleBasedIntent(String message) {
         String normalized = message.toLowerCase(Locale.ROOT);
         String repoHint = extractRepoHint(message);
         boolean trending = normalized.contains("热榜") || normalized.contains("trending");
@@ -115,8 +137,12 @@ public class IntentAgent {
         if (candidate == null) {
             return null;
         }
+        return cleanRepoHint(candidate);
+    }
+
+    private String cleanRepoHint(String candidate) {
         candidate = candidate.replaceAll("[),.;!?，。；！？]+$", "");
-        return candidate.endsWith(".git")
+        return candidate.toLowerCase(Locale.ROOT).endsWith(".git")
                 ? candidate.substring(0, candidate.length() - 4)
                 : candidate;
     }

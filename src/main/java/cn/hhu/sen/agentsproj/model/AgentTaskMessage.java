@@ -11,4 +11,10 @@ public class AgentTaskMessage {
     private String taskId;
     private String intent;
     private String repoHint;
+    private int expectedTaskAttempt;
+    private long enqueuedAtMillis;
+
+    public AgentTaskMessage(String taskId, String intent, String repoHint) {
+        this(taskId, intent, repoHint, 0, 0);
+    }
 }

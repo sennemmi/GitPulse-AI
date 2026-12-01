@@ -1,12 +1,18 @@
 package cn.hhu.sen.agentsproj.service;
 
 import java.util.List;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.LocalDateTime;
 
-import org.slf4j.MDC;
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
@@ -17,7 +23,6 @@ import cn.hhu.sen.agentsproj.agent.IntentAgent;
 import cn.hhu.sen.agentsproj.agent.ReportAgent;
 import cn.hhu.sen.agentsproj.entity.TaskRecord;
 import cn.hhu.sen.agentsproj.exception.NonRetryableException;
-import cn.hhu.sen.agentsproj.model.AgentTaskMessage;
 import cn.hhu.sen.agentsproj.model.ProjectAnalysis;
 import cn.hhu.sen.agentsproj.model.RepoItem;
 import cn.hhu.sen.agentsproj.model.TaskStatus;
@@ -27,7 +32,6 @@ import cn.hhu.sen.agentsproj.repository.TaskRecordRepository;
 import cn.hhu.sen.agentsproj.tools.GitHubTools;
 import cn.hhu.sen.agentsproj.tools.ImageTools;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.rocketmq.spring.core.RocketMQTemplate;
 
 @Slf4j
 @Service
@@ -41,8 +45,15 @@ public class GitHubWorkflowService {
     private final ObjectMapper objectMapper;
     private final IntentAgent intentAgent;
     private final TaskRecordRepository taskRepository;
-    private final RocketMQTemplate rocketMQTemplate;
+    private final WorkflowStore store;
+    private final OutboxPublisher publisher;
     private final AnalysisCacheService analysisCacheService;
+    private final DownstreamCalls downstream;
+    private final TransactionTemplate submission;
+    private final Clock clock;
+    private final Duration leaseDuration;
+    private final int maxAttempts;
+    private final boolean demoMode;
 
     public GitHubWorkflowService(ChatClient.Builder chatClientBuilder,
                                  GitHubTools gitHubTools,
@@ -52,8 +63,14 @@ public class GitHubWorkflowService {
                                  ObjectMapper objectMapper,
                                  IntentAgent intentAgent,
                                  TaskRecordRepository taskRepository,
-                                 RocketMQTemplate rocketMQTemplate,
+                                 WorkflowStore store,
+                                 OutboxPublisher publisher,
                                  AnalysisCacheService analysisCacheService,
+                                 DownstreamCalls downstream,
+                                 PlatformTransactionManager transactionManager,
+                                 Clock clock,
+                                 @Value("${app.workflow.task-timeout:25m}") Duration taskTimeout,
+                                 @Value("${app.workflow.execution-max-attempts:3}") int maxAttempts,
                                  @Value("${app.demo-mode:false}") boolean demoMode) {
         this.chatClient = chatClientBuilder.build();
         this.gitHubTools = gitHubTools;
@@ -63,133 +80,141 @@ public class GitHubWorkflowService {
         this.objectMapper = objectMapper;
         this.intentAgent = intentAgent;
         this.taskRepository = taskRepository;
-        this.rocketMQTemplate = rocketMQTemplate;
+        this.store = store;
+        this.publisher = publisher;
         this.analysisCacheService = analysisCacheService;
+        this.downstream = downstream;
+        this.submission = new TransactionTemplate(transactionManager);
+        this.clock = clock;
+        this.leaseDuration = taskTimeout.plusMinutes(1);
+        this.maxAttempts = Math.max(1, maxAttempts);
         this.demoMode = demoMode;
     }
 
-    private final boolean demoMode;
-
-    @Transactional
     public String submitTask(WorkflowContext ctx) {
+        return submitTask(ctx, null).getTaskId();
+    }
+
+    public TaskRecord submitTask(WorkflowContext ctx, String idempotencyKey) {
         IntentAgent.IntentResult result = intentAgent.recognizeIntent(ctx.getUserMessage());
         ctx.setRepoHint(result.repoHint());
 
         TaskRecord task = new TaskRecord();
         task.setTaskId(ctx.getSessionId());
+        task.setIdempotencyKey(idempotencyKey);
         task.setIntent(result.intent());
         task.setRepoHint(result.repoHint());
         task.setUserMessage(ctx.getUserMessage());
         task.setStatus(TaskStatus.PENDING.name());
-        taskRepository.save(task);
 
-        final String taskId = task.getTaskId();
-        final AgentTaskMessage message = new AgentTaskMessage(taskId, task.getIntent(), task.getRepoHint());
-        
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                rocketMQTemplate.convertAndSend("AGENT_PIPELINE_TOPIC", message);
-                log.info("[Producer] 任务已投递到 MQ, taskId: {}", taskId);
+        try {
+            return submission.execute(status -> {
+                var outbox = store.create(task);
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        publisher.afterCommit(outbox.getId());
+                    }
+                });
+                return task;
+            });
+        } catch (DataIntegrityViolationException collision) {
+            if (idempotencyKey == null) {
+                throw collision;
             }
-        });
-
-        return taskId;
+            return taskRepository.findByIdempotencyKey(idempotencyKey).orElseThrow(() -> collision);
+        }
     }
 
-    public void processTask(String taskId, WorkflowContext ctx) {
-        TaskRecord task = taskRepository.findById(taskId).orElseThrow();
-
-        if (TaskStatus.SUCCESS.name().equals(task.getStatus())) {
-            log.info("[Workflow] 任务已成功，忽略重复投递, taskId: {}", taskId);
+    public void processTask(String taskId, int expectedAttempt) {
+        var now = LocalDateTime.now(clock);
+        if (taskRepository.claim(taskId, expectedAttempt, now, now.plus(leaseDuration)) == 0) {
+            log.debug("[Workflow] 跳过已领取或已结束的消息 taskId={} expectedAttempt={}", taskId, expectedAttempt);
             return;
         }
 
-        if (TaskStatus.FAILED.name().equals(task.getStatus())) {
-            task.setStatus(TaskStatus.PENDING.name());
-            taskRepository.save(task);
-            log.info("[Workflow] 重试任务重置为 PENDING, taskId: {}", taskId);
+        TaskRecord task = taskRepository.findById(taskId).orElseThrow();
+        if (task.getExecutionAttempt() != expectedAttempt + 1 || task.getTaskStatus() != TaskStatus.PROCESSING
+                || task.getLeaseUntil() == null || !task.getLeaseUntil().isAfter(LocalDateTime.now(clock))) {
+            log.info("[Workflow] 领取后租约已失效 taskId={} expectedAttempt={}", taskId, expectedAttempt);
+            return;
         }
+        WorkflowContext ctx = WorkflowContext.builder().sessionId(taskId)
+                .repoHint(task.getRepoHint()).userMessage(task.getUserMessage()).build();
+        log.info("[Workflow] 开始执行 taskId={} attempt={} taskAgeMs={}", taskId,
+                task.getExecutionAttempt(), task.getCreateTime() == null ? null
+                        : Duration.between(task.getCreateTime(), now).toMillis());
+        long start = System.nanoTime();
 
+        String result;
         try {
-            updateStatus(task, TaskStatus.INTENT_RECOGNIZED);
-            log.info("[Workflow] 意图识别完成, taskId: {}, intent: {}", taskId, task.getIntent());
-
-            updateStatus(task, TaskStatus.DATA_FETCHING);
-            log.info("[Workflow] 开始数据抓取, taskId: {}", taskId);
-
-            String resultText = switch (task.getIntent()) {
-                case "FETCH_TRENDING" -> {
-                    updateStatus(task, TaskStatus.AI_ANALYZING);
-                    updateStatus(task, TaskStatus.REPORT_GENERATING);
-                    yield executeFetchTrending(ctx);
-                }
-                case "ANALYZE_ONLY" -> {
-                    updateStatus(task, TaskStatus.AI_ANALYZING);
-                    updateStatus(task, TaskStatus.REPORT_GENERATING);
-                    yield executeAnalyzeOnly(ctx);
-                }
-                case "ANALYZE_AND_GENERATE"  -> executeAnalyzeAndGenerate(ctx, task);
-                case "ANALYZE_AND_PUBLISH"   -> executeFullPipeline(ctx, task);
-                case "DIRECT_PUBLISH" -> {
-                    updateStatus(task, TaskStatus.AI_ANALYZING);
-                    updateStatus(task, TaskStatus.REPORT_GENERATING);
-                    yield executeDirectPublish(ctx);
-                }
-                default -> executeAnalyzeAndGenerate(ctx, task);
+            result = switch (task.getIntent()) {
+                case "FETCH_TRENDING" -> executeFetchTrending(ctx);
+                case "ANALYZE_ONLY" -> executeAnalyzeOnly(ctx);
+                case "ANALYZE_AND_PUBLISH" -> executeFullPipeline(ctx);
+                case "DIRECT_PUBLISH" -> executeDirectPublish(ctx);
+                default -> formatTechReport(executeResearchAndGenerate(ctx));
             };
+            if (result == null || result.isBlank()) {
+                throw new IllegalStateException("工作流未产出结果");
+            }
+        } catch (RuntimeException e) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw e; // The lease recovery path handles interrupted workers and process exits.
+            }
+            handleExecutionFailure(task, e);
+            return;
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            throw new IllegalStateException("工作流执行已取消");
+        }
+        String degradation = ctx.getTechReport() != null ? ctx.getTechReport().getDegradationReason()
+                : ctx.getAnalysis() != null ? ctx.getAnalysis().getDegradationReason() : null;
+        settle(task, degradation == null ? TaskStatus.SUCCESS : TaskStatus.DEGRADED, result, degradation);
+        log.info("[Workflow] 执行结束 taskId={} processingMs={}", taskId,
+                Duration.ofNanos(System.nanoTime() - start).toMillis());
+    }
 
-            updateStatus(task, TaskStatus.SUCCESS);
-            task.setResultData(resultText);
-            taskRepository.save(task);
-            log.info("[Workflow] 任务执行成功, taskId: {}", taskId);
+    private void settle(TaskRecord task, TaskStatus status, String result, String error) {
+        int updated = taskRepository.settle(task.getTaskId(), task.getExecutionAttempt(), status.name(),
+                result, error, LocalDateTime.now(clock));
+        log.info("[Workflow] 终态 taskId={} status={} committed={}", task.getTaskId(), status, updated == 1);
+    }
 
-        } catch (NonRetryableException e) {
-            log.error("[Workflow] 任务执行失败(不可重试), taskId: {}, errorCode: {}", taskId, e.getErrorCode(), e);
-            updateStatus(task, TaskStatus.FAILED);
-            task.setErrorMsg("[" + e.getErrorCode() + "] " + e.getMessage());
-            taskRepository.save(task);
-        } catch (Exception e) {
-            log.error("[Workflow] 任务执行失败(可重试), taskId: {}", taskId, e);
-            updateStatus(task, TaskStatus.FAILED);
-            task.setErrorMsg(e.getMessage());
-            taskRepository.save(task);
-            if (isRetryableException(e)) {
-                throw new RuntimeException("任务执行失败，触发MQ重试", e);
+    private void handleExecutionFailure(TaskRecord task, RuntimeException error) {
+        String message = WorkflowRetry.describe(error);
+        var delay = WorkflowRetry.delay(error, task.getExecutionAttempt());
+        if (delay.isPresent() && task.getExecutionAttempt() < maxAttempts) {
+            var due = LocalDateTime.now(clock).plus(delay.get());
+            boolean scheduled = store.retry(task, due, message, false);
+            log.warn("[Workflow] 执行重试 taskId={} attempt={} due={} scheduled={} error={}", task.getTaskId(),
+                    task.getExecutionAttempt(), due, scheduled, message);
+            return;
+        }
+        settle(task, TaskStatus.FAILED, null, message);
+    }
+
+    @Scheduled(fixedDelayString = "${app.workflow.recovery-scan-ms:5000}")
+    public void recoverExpiredTasks() {
+        var now = LocalDateTime.now(clock);
+        for (TaskRecord task : taskRepository.findExpired(now, PageRequest.of(0, 50))) {
+            try {
+                String error = "WORKER_LEASE_EXPIRED: 任务执行超时或 Worker 退出";
+                if (task.getExecutionAttempt() < maxAttempts) {
+                    store.retry(task, now, error, true);
+                } else {
+                    store.recoverFailed(task, error);
+                }
+            } catch (RuntimeException e) {
+                log.error("[Workflow] 恢复任务失败 taskId={}", task.getTaskId(), e);
             }
         }
     }
 
-    private void updateStatus(TaskRecord task, TaskStatus next) {
-        TaskStatus current = task.getTaskStatus();
-        task.transitionTo(next);
-        taskRepository.save(task);
-        log.info("[Workflow] 状态转换: {} -> {}", current, next);
-    }
-
-    private boolean isRetryableException(Exception e) {
-        String message = e.getMessage();
-        if (message == null) {
-            return true;
-        }
-        String lowerMessage = message.toLowerCase();
-        return lowerMessage.contains("timeout") 
-            || lowerMessage.contains("503")
-            || lowerMessage.contains("502")
-            || lowerMessage.contains("rate limit")
-            || lowerMessage.contains("429")
-            || lowerMessage.contains("connection refused")
-            || lowerMessage.contains("socket timeout");
-    }
-
     private String executeFetchTrending(WorkflowContext ctx) {
-        try {
-            List<RepoItem> repos = gitHubTools.fetchTrendingRepos("", "daily");
-            ctx.setTrendingRepos(repos);
-            return formatTrendingList(repos);
-        } catch (Exception e) {
-            throw new RuntimeException("获取热榜失败", e);
-        }
+        List<RepoItem> repos = gitHubTools.fetchTrendingRepos("", "daily");
+        ctx.setTrendingRepos(repos);
+        return formatTrendingList(repos);
     }
 
     private String executeAnalyzeOnly(WorkflowContext ctx) {
@@ -199,13 +224,8 @@ public class GitHubWorkflowService {
         return formatAnalysis(analysis);
     }
 
-    private String executeAnalyzeAndGenerate(WorkflowContext ctx, TaskRecord task) {
-        TechReport report = executeResearchAndGenerate(ctx, task);
-        return formatTechReport(report);
-    }
-
-    private String executeFullPipeline(WorkflowContext ctx, TaskRecord task) {
-        TechReport report = executeResearchAndGenerate(ctx, task);
+    private String executeFullPipeline(WorkflowContext ctx) {
+        TechReport report = executeResearchAndGenerate(ctx);
 
         String imagePrompt = buildImagePrompt(ctx.getAnalysis());
         String imageUrl = imageTools.generateImage(imagePrompt);
@@ -217,18 +237,16 @@ public class GitHubWorkflowService {
                 report.getTechStack(),
                 imageUrl);
 
-        return "技术报告生成成功！\n\n" + formatTechReport(report)
+        return "技术报告已导出。\n\n" + formatTechReport(report)
                 + "\n\n图片：" + imageUrl + "\n\n导出文件：" + exportPath;
     }
 
-    private TechReport executeResearchAndGenerate(WorkflowContext ctx, TaskRecord task) {
+    private TechReport executeResearchAndGenerate(WorkflowContext ctx) {
         String fullName = resolveTargetRepo(ctx);
         
-        updateStatus(task, TaskStatus.AI_ANALYZING);
         ProjectAnalysis analysis = analysisCacheService.getOrAnalyze(fullName);
         ctx.setAnalysis(analysis);
 
-        updateStatus(task, TaskStatus.REPORT_GENERATING);
         TechReport report = reportAgent.generateTechReport(analysis);
         ctx.setTechReport(report);
         return report;
@@ -247,11 +265,11 @@ public class GitHubWorkflowService {
             return "直接导出成功！\n\n文件：" + exportPath;
         }
 
-        extracted = chatClient.prompt()
+        extracted = downstream.call(DownstreamCalls.Kind.LLM, () -> chatClient.prompt()
                 .system(new ClassPathResource("prompts/direct-publish-agent.st"))
                 .user(ctx.getUserMessage())
                 .call()
-                .content();
+                .content());
 
         try {
             String cleanJson = extracted.replaceAll("```json|```", "").trim();
@@ -298,6 +316,9 @@ public class GitHubWorkflowService {
             }
         }
 
+        if (repos.isEmpty()) {
+            throw NonRetryableException.invalidRequest("GitHub 热榜没有可分析的项目");
+        }
         String fullName = repos.get(index).getFullName();
         log.info("[Workflow] 使用热榜第{}名: {}", index + 1, fullName);
         return fullName;
@@ -331,7 +352,8 @@ public class GitHubWorkflowService {
                 **快速上手**：`%s`
                 """.formatted(a.getFullName(), a.getOneLiner(), a.getWhyPopular(),
                 a.getHighlights() != null ? String.join(" / ", a.getHighlights()) : "",
-                a.getTargetAudience(), a.getQuickStart());
+                a.getTargetAudience(), a.getQuickStart()) + (a.getDegradationReason() == null
+                        ? "" : "\n**降级原因**：" + a.getDegradationReason() + "\n");
     }
 
     private String formatTechReport(TechReport r) {
@@ -341,7 +363,8 @@ public class GitHubWorkflowService {
                 **项目**：%s
                 **定位**：%s
                 **成熟度**：%s
-                **评分**：%d/100
+                **评分**：%s
+                **报告质量**：%s
                 
                 **核心技术价值**：
                 %s
@@ -354,11 +377,12 @@ public class GitHubWorkflowService {
                 r.getRepoName(),
                 r.getSummary(),
                 r.getMaturity(),
-                r.getScore() != null ? r.getScore() : 0,
+                r.getScore() != null ? r.getScore() + "/100" : "未评分",
+                r.getDegradationReason() == null ? r.getQuality() : r.getQuality() + " · " + r.getDegradationReason(),
                 r.getCoreValue(),
                 r.getTechStack() != null ? String.join(" / ", r.getTechStack()) : "",
                 r.getRiskPoints() != null ? String.join(" / ", r.getRiskPoints()) : "",
                 r.getAdoptionAdvice(),
-                r.getCompetitorComparison());
+                r.getCompetitorComparison() != null ? r.getCompetitorComparison() : "暂无可核对的候选");
     }
 }

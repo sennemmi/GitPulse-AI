@@ -3,17 +3,25 @@ package cn.hhu.sen.agentsproj.entity;
 import cn.hhu.sen.agentsproj.model.TaskStatus;
 import jakarta.persistence.*;
 import lombok.Data;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import org.springframework.data.domain.Persistable;
 import java.time.LocalDateTime;
 
 @Data
 @Entity
 @Table(name = "task_record")
-public class TaskRecord {
+public class TaskRecord implements Persistable<String> {
     @Id
     private String taskId;
     private String intent;
     private String repoHint;
     private String status;
+    @JsonIgnore
+    private String idempotencyKey;
+    @JsonIgnore
+    private int executionAttempt;
+    @JsonIgnore
+    private LocalDateTime leaseUntil;
 
     @Column(columnDefinition = "TEXT")
     private String resultData;
@@ -43,12 +51,15 @@ public class TaskRecord {
         return status != null ? TaskStatus.valueOf(status) : null;
     }
 
-    public void transitionTo(TaskStatus next) {
-        TaskStatus current = getTaskStatus();
-        if (current == null) {
-            throw new IllegalStateException("当前状态为空，无法转换");
-        }
-        TaskStatus validated = current.transition(next);
-        this.status = validated.name();
+    @Override
+    @JsonIgnore
+    public String getId() {
+        return taskId;
+    }
+
+    @Override
+    @JsonIgnore
+    public boolean isNew() {
+        return createTime == null;
     }
 }
